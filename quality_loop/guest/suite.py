@@ -21,34 +21,93 @@ are copied to ``results``. :data:`IN_GUEST` is set for the suite, which is how
 
 from __future__ import annotations
 
+import codecs
+import os
 import pathlib
 import shutil
 import subprocess
 import sys
 import time
 
+try:
+    import fcntl
+except ImportError:     # a Windows host
+    fcntl = None
+
 from quality_loop.guest import IN_GUEST, Guest, sh_quote
+
+
+#: How long a run of NUL bytes in the log may stay before it is taken as
+#: written: one the guest really wrote would otherwise stop the reading.
+_NUL_PATIENCE = 30.0
+
+
+def read_uncached(path: pathlib.Path, position: int = 0) -> bytes:
+    """``path`` from ``position`` on, past this machine's file cache.
+
+    A Windows guest's share is the guest's own folder, mounted here by
+    ``mount_smbfs``. Read while the guest was writing it, macOS's SMB client
+    handed back NUL bytes for a stretch it had the new size of but not yet
+    the data, and kept handing them back from its cache - copying the log at
+    the end too: XeFM's suite logs had lost a stretch in about one Windows
+    run in six, once the very lines that said why a worker died (xefm#1056).
+    ``F_NOCACHE`` (macOS) has each read go to the server."""
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        if fcntl is not None and hasattr(fcntl, "F_NOCACHE"):
+            fcntl.fcntl(fd, fcntl.F_NOCACHE, 1)
+        os.lseek(fd, position, os.SEEK_SET)
+        chunks = []
+        while True:
+            chunk = os.read(fd, 1 << 20)
+            if not chunk:
+                return b"".join(chunks)
+            chunks.append(chunk)
+    finally:
+        os.close(fd)
+
+
+def copy_uncached(source: pathlib.Path, target: pathlib.Path) -> None:
+    """:func:`shutil.copy2` with the data read by :func:`read_uncached`."""
+    data = read_uncached(source)
+    for _ in range(5):
+        if b"\0" not in data:
+            break
+        time.sleep(1)
+        data = read_uncached(source)
+    target.write_bytes(data)
+    shutil.copystat(source, target)
 
 
 def follow(log: pathlib.Path, done: pathlib.Path, patience: float) -> int:
     """Print ``log`` as it grows until ``done`` holds an exit code; 3 when
-    nothing ends within ``patience`` seconds."""
+    nothing ends within ``patience`` seconds.
+
+    A run of NUL bytes is taken for data not here yet (:func:`read_uncached`)
+    and read again, up to :data:`_NUL_PATIENCE`."""
     position, deadline, finished_at = 0, time.monotonic() + patience, None
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    nul_since: float | None = None
     while True:
         finished = done.exists()
-        chunk = ""
-        if log.exists():
-            with log.open("r", encoding="utf-8", errors="replace") as f:
-                f.seek(position)
-                chunk = f.read()
-                position = f.tell()
-            if chunk:
-                sys.stdout.write(chunk)
-                sys.stdout.flush()
+        data = read_uncached(log, position) if log.exists() else b""
+        hole = data.find(b"\0")
+        if hole >= 0:
+            nul_since = nul_since or time.monotonic()
+            if time.monotonic() - nul_since < _NUL_PATIENCE:
+                data = data[:hole]
+            else:
+                nul_since = None
+        else:
+            nul_since = None
+        if data:
+            position += len(data)
+            sys.stdout.write(decoder.decode(data))
+            sys.stdout.flush()
         if finished:
             # Over SMB the log's last writes can show up after the exit code
             # does: read on until it has stopped growing.
-            if chunk or (time.monotonic() - finished_at if finished_at else 0) < 3:
+            if data or nul_since or (time.monotonic() - finished_at if finished_at else 0) < 3:
                 finished_at = finished_at or time.monotonic()
                 time.sleep(1)
                 continue
@@ -100,7 +159,7 @@ def run_pytest(guest: Guest, stage: pathlib.Path, python: str, args: list[str], 
         results.mkdir(parents=True, exist_ok=True)
         for kept in (log, junit):
             if kept.exists():
-                shutil.copy2(kept, results / kept.name)
+                copy_uncached(kept, results / kept.name)
         if guest.windows:
             guest.forget_task(task)
     return code

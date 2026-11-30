@@ -140,7 +140,11 @@ and returns its exit code (3 when it never told):
 - **Windows:** in the signed-in desktop session, from a scheduled task, with
   `python.exe` - a console of its own, which a test that runs a console
   program needs to inherit. Its output is a log on the share, printed on the
-  host as it grows.
+  host as it grows. The share is the guest's folder mounted here by
+  `mount_smbfs`, and macOS's SMB client hands back NUL bytes for data it has
+  the new size of but not yet the contents, from its cache: the log is read
+  with `F_NOCACHE`, a run of NULs is read again (for up to 30 s) before it is
+  taken as written, and the copy kept in `results` is read the same way.
 - **macOS and a container:** over the command's own stdout.
 
 `boot/pytest_main.py` writes the exit code to a file on the share when pytest
