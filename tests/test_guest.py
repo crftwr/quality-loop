@@ -322,3 +322,48 @@ def test_run_pytest_answers_3_when_the_runner_never_reports(share, tmp_path):
     assert suite.run_pytest(guest, stage, sys.executable, [], cwd=str(stage),
                             results=tmp_path / "r") == 3
     assert "gone" in (tmp_path / "r" / "pytest.log").read_text()
+
+
+def test_follow_reads_a_run_of_nuls_again_until_the_data_is_there(tmp_path, capsys, monkeypatch):
+    """macOS's SMB client hands back NULs for data not there yet (xefm#1056):
+    the follower waits for them to fill in instead of printing them."""
+    from quality_loop.guest import suite
+    log, done = tmp_path / "pytest.log", tmp_path / "exit-code"
+    log.write_bytes(b"one\n" + b"\0" * 4 + b"three\n")
+    reads = []
+    real = suite.read_uncached
+
+    def reading(path, position=0):
+        reads.append(position)
+        if len(reads) == 2:      # the second read: the stretch has arrived
+            log.write_bytes(b"one\ntwo\nthree\n")
+            done.write_text("0")
+        return real(path, position)
+
+    monkeypatch.setattr(suite, "read_uncached", reading)
+    monkeypatch.setattr(suite.time, "sleep", lambda s: None)
+    assert suite.follow(log, done, patience=60) == 0
+    out = capsys.readouterr().out
+    assert out == "one\ntwo\nthree\n"
+    assert "\0" not in out
+
+
+def test_follow_takes_a_nul_run_that_stays_as_written(tmp_path, capsys, monkeypatch):
+    from quality_loop.guest import suite
+    log, done = tmp_path / "pytest.log", tmp_path / "exit-code"
+    log.write_bytes(b"a\0b\n")
+    done.write_text("0")
+    clock = iter(range(0, 10000, 10))
+    monkeypatch.setattr(suite.time, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(suite.time, "sleep", lambda s: None)
+    assert suite.follow(log, done, patience=100000) == 0
+    assert capsys.readouterr().out == "a\0b\n"
+
+
+def test_copy_uncached_keeps_the_bytes_and_the_times(tmp_path):
+    from quality_loop.guest import suite
+    source, target = tmp_path / "s.log", tmp_path / "t.log"
+    source.write_bytes("héllo\n".encode())
+    suite.copy_uncached(source, target)
+    assert target.read_bytes() == source.read_bytes()
+    assert abs(target.stat().st_mtime - source.stat().st_mtime) < 1
